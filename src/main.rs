@@ -12,7 +12,8 @@ use hickory_resolver::proto::rr::{Name, RData, Record, RecordType};
 use indicatif::{ProgressBar, ProgressStyle};
 use ipnet::IpNet;
 use std::collections::{HashMap, HashSet};
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -30,13 +31,28 @@ const VALID_QUERY_TYPES: &[&str] = &[
 #[command(author, version, about, long_about = None)]
 #[command(override_usage = "ruresol [OPTIONS] --type TYPE [--type TYPE ...] [-- DOMAIN ...]")]
 struct Args {
-    /// Custom DNS resolvers (e.g., 8.8.8.8 or 127.0.0.1:5353). Can be used multiple times.
+    /// Custom DNS resolvers (e.g., 8.8.8.8, 127.0.0.1:5353, or with --doq: [SNI@]IP[:PORT]).
+    /// Can be used multiple times.
     #[arg(short = 'R', long)]
     resolver: Vec<String>,
 
     /// Use DNS-over-HTTPS (Routes via Cloudflare's secure endpoint)
     #[arg(long, conflicts_with = "resolver")]
     doh: bool,
+
+    /// Use DNS-over-QUIC (RFC 9250 on UDP/853). Pass bare --doq (defaults to adguard, or
+    /// custom -R [SNI@]IP[:PORT] only) or --doq=PRESET[,PRESET...] (allowed: adguard,
+    /// controld, nextdns, quad9, all; can be repeated and combined with -R).
+    #[arg(
+        long,
+        value_name = "PRESET",
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "",
+        value_parser = parse_doq_spec,
+        conflicts_with = "doh"
+    )]
+    doq: Option<Vec<DoqSpec>>,
 
     /// Concurrency limit (number of simultaneous requests)
     #[arg(short = 'c', long, default_value_t = 25)]
@@ -161,6 +177,289 @@ fn parse_show_filter(s: &str) -> Result<String, String> {
 /// Parse and validate a CIDR for --match-cidr (e.g. "10.0.0.0/8" or "2001:db8::/32")
 fn parse_cidr(s: &str) -> Result<IpNet, String> {
     s.parse::<IpNet>().map_err(|e| format!("invalid CIDR '{}': {}", s, e))
+}
+
+/// Default port for plain UDP/TCP DNS resolvers.
+const DEFAULT_DNS_PORT: u16 = 53;
+
+/// Default port for RFC 9250 DNS-over-QUIC resolvers.
+const DEFAULT_DOQ_PORT: u16 = 853;
+
+/// Unfiltered RFC 9250 DoQ upstream presets.
+/// Unfiltered endpoints avoid synthetic 0.0.0.0/NXDOMAIN answers from ad/malware blockers,
+/// which would interfere with bulk recon features like --wildcard-filter and --exclude-private.
+const ADGUARD_DOQ_SNI: &str = "unfiltered.adguard-dns.com";
+const ADGUARD_DOQ_IPS: &[IpAddr] = &[
+    IpAddr::V4(Ipv4Addr::new(94, 140, 14, 140)),
+    IpAddr::V4(Ipv4Addr::new(94, 140, 14, 141)),
+    IpAddr::V6(Ipv6Addr::new(0x2a10, 0x50c0, 0, 0, 0, 0, 0x1, 0xff)),
+    IpAddr::V6(Ipv6Addr::new(0x2a10, 0x50c0, 0, 0, 0, 0, 0x2, 0xff)),
+];
+
+const CONTROLD_DOQ_SNI: &str = "p0.freedns.controld.com";
+const CONTROLD_DOQ_IPS: &[IpAddr] = &[
+    IpAddr::V4(Ipv4Addr::new(76, 76, 2, 11)),
+    IpAddr::V6(Ipv6Addr::new(0x2606, 0x1a40, 0, 0, 0, 0, 0, 0x11)),
+];
+
+const NEXTDNS_DOQ_SNI: &str = "dns.nextdns.io";
+const NEXTDNS_DOQ_IPS: &[IpAddr] = &[
+    IpAddr::V4(Ipv4Addr::new(45, 90, 28, 0)),
+    IpAddr::V4(Ipv4Addr::new(45, 90, 30, 0)),
+    IpAddr::V6(Ipv6Addr::new(0x2a07, 0xa8c0, 0, 0, 0, 0, 0, 0)),
+    IpAddr::V6(Ipv6Addr::new(0x2a07, 0xa8c1, 0, 0, 0, 0, 0, 0)),
+];
+
+const QUAD9_DOQ_SNI: &str = "dns10.quad9.net";
+const QUAD9_DOQ_IPS: &[IpAddr] = &[
+    IpAddr::V4(Ipv4Addr::new(9, 9, 9, 10)),
+    IpAddr::V4(Ipv4Addr::new(149, 112, 112, 10)),
+    IpAddr::V6(Ipv6Addr::new(0x2620, 0xfe, 0, 0, 0, 0, 0, 0x10)),
+    IpAddr::V6(Ipv6Addr::new(0x2620, 0xfe, 0, 0, 0, 0, 0xfe, 0x10)),
+];
+
+/// Valid values for `--doq=PRESET[,PRESET...]`.
+const VALID_DOQ_PRESETS: &[&str] = &["adguard", "controld", "nextdns", "quad9", "all"];
+
+/// Built-in unfiltered RFC 9250 DoQ upstream providers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum DoqPreset {
+    Adguard,
+    Controld,
+    Nextdns,
+    Quad9,
+}
+
+const ALL_DOQ_PRESETS: &[DoqPreset] =
+    &[DoqPreset::Adguard, DoqPreset::Controld, DoqPreset::Nextdns, DoqPreset::Quad9];
+
+impl DoqPreset {
+    const fn server_name(self) -> &'static str {
+        match self {
+            Self::Adguard => ADGUARD_DOQ_SNI,
+            Self::Controld => CONTROLD_DOQ_SNI,
+            Self::Nextdns => NEXTDNS_DOQ_SNI,
+            Self::Quad9 => QUAD9_DOQ_SNI,
+        }
+    }
+
+    const fn ips(self) -> &'static [IpAddr] {
+        match self {
+            Self::Adguard => ADGUARD_DOQ_IPS,
+            Self::Controld => CONTROLD_DOQ_IPS,
+            Self::Nextdns => NEXTDNS_DOQ_IPS,
+            Self::Quad9 => QUAD9_DOQ_IPS,
+        }
+    }
+
+    fn endpoints(self) -> Vec<DoqEndpoint> {
+        let server_name: Arc<str> = Arc::from(self.server_name());
+        self.ips()
+            .iter()
+            .map(|&ip| DoqEndpoint {
+                server_name: Arc::clone(&server_name),
+                ip,
+                port: DEFAULT_DOQ_PORT,
+            })
+            .collect()
+    }
+}
+
+/// Parsed value of one `--doq` or `--doq=PRESET[,PRESET...]` occurrence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DoqSpec {
+    /// Bare `--doq` with no explicit preset (uses `-R` if provided, otherwise `Adguard`).
+    Bare,
+    /// One or more explicit presets (including expansion of `all`).
+    Presets(Vec<DoqPreset>),
+}
+
+/// Parse `--doq` / `--doq=PRESET[,PRESET...]` (case-insensitive).
+fn parse_doq_spec(raw: &str) -> Result<DoqSpec, String> {
+    if raw.is_empty() {
+        return Ok(DoqSpec::Bare);
+    }
+    let mut presets = Vec::new();
+    for item in raw.split(',') {
+        if item.is_empty() {
+            return Err(format!(
+                "empty DoQ preset in '{}'. Allowed: {}",
+                raw,
+                VALID_DOQ_PRESETS.join(", ")
+            ));
+        }
+        match item.to_ascii_lowercase().as_str() {
+            "adguard" => presets.push(DoqPreset::Adguard),
+            "controld" => presets.push(DoqPreset::Controld),
+            "nextdns" => presets.push(DoqPreset::Nextdns),
+            "quad9" => presets.push(DoqPreset::Quad9),
+            "all" => presets.extend_from_slice(ALL_DOQ_PRESETS),
+            _ => {
+                return Err(format!(
+                    "invalid DoQ preset '{}'. Allowed: {}",
+                    item,
+                    VALID_DOQ_PRESETS.join(", ")
+                ));
+            }
+        }
+    }
+    Ok(DoqSpec::Presets(presets))
+}
+
+/// Validated DNS-over-QUIC endpoint parsed from `[SNI@]IP[:PORT]`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct DoqEndpoint {
+    server_name: Arc<str>,
+    ip: IpAddr,
+    port: u16,
+}
+
+impl DoqEndpoint {
+    /// Convert this endpoint into a QUIC-only [`NameServerConfig`] trusting negative responses.
+    fn into_name_server_config(self) -> NameServerConfig {
+        let mut quic =
+            ConnectionConfig::new(ProtocolConfig::Quic { server_name: self.server_name });
+        quic.port = self.port;
+        NameServerConfig::new(self.ip, true, vec![quic])
+    }
+}
+
+/// Parse an `IP`, `[IPv6]`, or `IP:PORT` / `[IPv6]:PORT` endpoint address.
+fn parse_ip_port(addr: &str, default_port: u16) -> Result<(IpAddr, u16), String> {
+    if let Ok(ip) = addr.parse::<IpAddr>() {
+        return Ok((ip, default_port));
+    }
+    if let Some(inner) = addr.strip_prefix('[').and_then(|s| s.strip_suffix(']'))
+        && let Ok(ip6) = inner.parse::<Ipv6Addr>()
+    {
+        return Ok((IpAddr::V6(ip6), default_port));
+    }
+    if let Ok(sa) = addr.parse::<SocketAddr>() {
+        if sa.port() == 0 {
+            return Err("port must be between 1 and 65535".to_string());
+        }
+        return Ok((sa.ip(), sa.port()));
+    }
+    Err("expected IP or IP:PORT".to_string())
+}
+
+/// Validate a TLS SNI server name (ASCII DNS hostname or IP literal) for X.509 verification.
+fn validate_sni(raw: &str) -> Result<String, String> {
+    let trimmed = raw.strip_suffix('.').unwrap_or(raw);
+    if trimmed.is_empty() {
+        return Err("empty SNI server name".to_string());
+    }
+    if let Ok(ip) = trimmed.parse::<IpAddr>() {
+        return Ok(ip.to_string());
+    }
+    if trimmed.len() > 253 {
+        return Err("SNI server name exceeds 253 bytes".to_string());
+    }
+    let mut last_label = "";
+    for label in trimmed.split('.') {
+        if label.is_empty() || label.len() > 63 {
+            return Err(format!("invalid SNI label in '{}'", raw));
+        }
+        if label.starts_with('-') || label.ends_with('-') {
+            return Err(format!("SNI label cannot start or end with '-' in '{}'", raw));
+        }
+        if !label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+            return Err(format!("invalid character in SNI '{}'", raw));
+        }
+        last_label = label;
+    }
+    if last_label.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("invalid SNI '{}': final label cannot be all digits", raw));
+    }
+    Ok(trimmed.to_ascii_lowercase())
+}
+
+impl FromStr for DoqEndpoint {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let (explicit_sni, addr_part) = match s.split_once('@') {
+            Some((sni, addr)) => (Some(sni), addr),
+            None => (None, s),
+        };
+
+        let (ip, port) = parse_ip_port(addr_part, DEFAULT_DOQ_PORT).map_err(|reason| {
+            format!(
+                "invalid DoQ resolver '{}': {} (use [SNI@]IP[:PORT], IPv6: [SNI@][::1]:853)",
+                s, reason
+            )
+        })?;
+
+        let server_name: Arc<str> = match explicit_sni {
+            Some(raw_sni) => {
+                let validated = validate_sni(raw_sni).map_err(|reason| {
+                    format!("invalid DoQ resolver '{}': {} (use [SNI@]IP[:PORT])", s, reason)
+                })?;
+                Arc::from(validated)
+            }
+            // Fall back to the canonical IP literal for certificates with IP SANs.
+            None => Arc::from(ip.to_string()),
+        };
+
+        Ok(Self { server_name, ip, port })
+    }
+}
+
+/// Build a DoQ [`ResolverConfig`] from `--doq[=PRESET[,...]]` specs and `-R [SNI@]IP[:PORT]`
+/// endpoints.
+///
+/// Bare `--doq` with no `-R` uses the default `adguard` preset; bare `--doq` with `-R` uses only
+/// the custom `-R` endpoints; explicit `--doq=PRESET[,...]` pools all named presets together with
+/// any `-R` endpoints, deduplicating identical endpoints while preserving order.
+fn build_doq_config(doq_specs: &[DoqSpec], resolvers: &[String]) -> Result<ResolverConfig, String> {
+    let mut explicit_presets = Vec::new();
+    for spec in doq_specs {
+        match spec {
+            DoqSpec::Bare => {}
+            DoqSpec::Presets(list) => explicit_presets.extend_from_slice(list),
+        }
+    }
+
+    let mut endpoints = Vec::new();
+    if explicit_presets.is_empty() && resolvers.is_empty() {
+        endpoints.extend(DoqPreset::Adguard.endpoints());
+    } else {
+        for preset in explicit_presets {
+            endpoints.extend(preset.endpoints());
+        }
+        for raw in resolvers {
+            endpoints.push(raw.parse::<DoqEndpoint>()?);
+        }
+    }
+
+    let mut seen = HashSet::with_capacity(endpoints.len());
+    let mut cfg = ResolverConfig::from_parts(None, vec![], vec![]);
+    for endpoint in endpoints {
+        if seen.insert(endpoint.clone()) {
+            cfg.add_name_server(endpoint.into_name_server_config());
+        }
+    }
+    Ok(cfg)
+}
+
+/// Build a plain UDP+TCP [`ResolverConfig`] from custom `-R IP[:PORT]` specs.
+fn build_plain_resolver_config(resolvers: &[String]) -> Result<ResolverConfig, String> {
+    let mut cfg = ResolverConfig::from_parts(None, vec![], vec![]);
+    for raw in resolvers {
+        if raw.contains('@') {
+            return Err(format!("invalid resolver '{}': SNI@IP[:PORT] syntax requires --doq", raw));
+        }
+        let (ip, port) = parse_ip_port(raw, DEFAULT_DNS_PORT).map_err(|reason| {
+            format!("invalid resolver '{}': {} (use IP or IP:PORT, IPv6: [::1]:5353)", raw, reason)
+        })?;
+        // Build UDP + TCP connections with the (possibly non-default) port
+        let mut udp = ConnectionConfig::new(ProtocolConfig::Udp);
+        udp.port = port;
+        let mut tcp = ConnectionConfig::new(ProtocolConfig::Tcp);
+        tcp.port = port;
+        cfg.add_name_server(NameServerConfig::new(ip, true, vec![udp, tcp]));
+    }
+    Ok(cfg)
 }
 
 /// Classify a LookupResult status string into a filter category
@@ -1147,35 +1446,31 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::process::exit(1);
     }
 
-    // NOTE: The custom (`-R`) and DoH branches below use ResolverOpts::default(), while
+    // NOTE: The custom (`-R`), DoH, and DoQ branches below use ResolverOpts::default(), while
     // the system branch keeps whatever read_system_conf() returns. As a result, search
     // domains, ndots, and similar resolution behaviour differ between them: a bare name
     // like "foo" may be search-suffixed by the system resolver but queried literally via
-    // `-R 8.8.8.8` or `--doh`. This is intentional for a bulk tool, but callers relying
+    // `-R 8.8.8.8`, `--doh`, or `--doq`. This is intentional for a bulk tool, but callers relying
     // on search-list expansion should pass fully-qualified names.
-    // Initialize Resolver Config (Custom vs System Default)
+    // Initialize Resolver Config (DoH, DoQ, Custom UDP/TCP, or System Default)
     let (config, mut opts) = if args.doh {
         (ResolverConfig::https(&CLOUDFLARE), ResolverOpts::default())
-    } else if !args.resolver.is_empty() {
-        let mut cfg = ResolverConfig::from_parts(None, vec![], vec![]);
-        for r in &args.resolver {
-            // Accept either "IP" (port 53) or "IP:PORT"
-            let (ip, port): (IpAddr, u16) = if let Ok(ip) = r.parse::<IpAddr>() {
-                (ip, 53)
-            } else if let Ok(sa) = r.parse::<SocketAddr>() {
-                (sa.ip(), sa.port())
-            } else {
-                eprintln!("error: invalid resolver '{}'. Use IP or IP:PORT (IPv6: [::1]:5353)", r);
+    } else if let Some(doq_specs) = &args.doq {
+        match build_doq_config(doq_specs, &args.resolver) {
+            Ok(cfg) => (cfg, ResolverOpts::default()),
+            Err(e) => {
+                eprintln!("error: {}", e);
                 std::process::exit(1);
-            };
-            // Build UDP + TCP connections with the (possibly non-default) port
-            let mut udp = ConnectionConfig::new(ProtocolConfig::Udp);
-            udp.port = port;
-            let mut tcp = ConnectionConfig::new(ProtocolConfig::Tcp);
-            tcp.port = port;
-            cfg.add_name_server(NameServerConfig::new(ip, true, vec![udp, tcp]));
+            }
         }
-        (cfg, ResolverOpts::default())
+    } else if !args.resolver.is_empty() {
+        match build_plain_resolver_config(&args.resolver) {
+            Ok(cfg) => (cfg, ResolverOpts::default()),
+            Err(e) => {
+                eprintln!("error: {}", e);
+                std::process::exit(1);
+            }
+        }
     } else {
         hickory_resolver::system_conf::read_system_conf()?
     };
@@ -2266,5 +2561,377 @@ mod tests {
             RecordEntry::WithPriority { priority: 10, value: "mail.x".into() }.value_str(),
             "mail.x"
         );
+    }
+
+    // ── DoQ & custom resolver parsing ────────────────────────────────────────
+    #[test]
+    fn doq_endpoint_parses_ipv4_and_ipv6_variants() {
+        // Bare IPv4 defaults to port 853 and IP literal SNI
+        let ep: DoqEndpoint = "94.140.14.140".parse().unwrap();
+        assert_eq!(ep.ip, ip("94.140.14.140"));
+        assert_eq!(ep.port, 853);
+        assert_eq!(ep.server_name.as_ref(), "94.140.14.140");
+
+        // IPv4:PORT
+        let ep: DoqEndpoint = "94.140.14.140:8853".parse().unwrap();
+        assert_eq!(ep.ip, ip("94.140.14.140"));
+        assert_eq!(ep.port, 8853);
+        assert_eq!(ep.server_name.as_ref(), "94.140.14.140");
+
+        // Bare IPv6, bracketed IPv6, and [IPv6]:PORT fall back to unbracketed IP literal SNI
+        let ep: DoqEndpoint = "2a10:50c0::1:ff".parse().unwrap();
+        assert_eq!(ep.ip, ip("2a10:50c0::1:ff"));
+        assert_eq!(ep.port, 853);
+        assert_eq!(ep.server_name.as_ref(), "2a10:50c0::1:ff");
+
+        let ep: DoqEndpoint = "[2a10:50c0::1:ff]".parse().unwrap();
+        assert_eq!(ep.ip, ip("2a10:50c0::1:ff"));
+        assert_eq!(ep.port, 853);
+        assert_eq!(ep.server_name.as_ref(), "2a10:50c0::1:ff");
+
+        let ep: DoqEndpoint = "[2a10:50c0::1:ff]:8853".parse().unwrap();
+        assert_eq!(ep.ip, ip("2a10:50c0::1:ff"));
+        assert_eq!(ep.port, 8853);
+        assert_eq!(ep.server_name.as_ref(), "2a10:50c0::1:ff");
+
+        // Explicit SNI@IP[:PORT] (normalizes case and trailing dot)
+        let ep: DoqEndpoint = "unfiltered.adguard-dns.com@94.140.14.140".parse().unwrap();
+        assert_eq!(ep.ip, ip("94.140.14.140"));
+        assert_eq!(ep.port, 853);
+        assert_eq!(ep.server_name.as_ref(), "unfiltered.adguard-dns.com");
+
+        let ep: DoqEndpoint = "P0.FreeDNS.ControlD.Com.@76.76.2.11:8853".parse().unwrap();
+        assert_eq!(ep.ip, ip("76.76.2.11"));
+        assert_eq!(ep.port, 8853);
+        assert_eq!(ep.server_name.as_ref(), "p0.freedns.controld.com");
+
+        let ep: DoqEndpoint = "p0.freedns.controld.com@2606:1a40::11".parse().unwrap();
+        assert_eq!(ep.ip, ip("2606:1a40::11"));
+        assert_eq!(ep.port, 853);
+        assert_eq!(ep.server_name.as_ref(), "p0.freedns.controld.com");
+
+        let ep: DoqEndpoint = "dns.nextdns.io@[2a07:a8c0::]:8853".parse().unwrap();
+        assert_eq!(ep.ip, ip("2a07:a8c0::"));
+        assert_eq!(ep.port, 8853);
+        assert_eq!(ep.server_name.as_ref(), "dns.nextdns.io");
+
+        let ep: DoqEndpoint = "dns10.quad9.net@[2620:fe::10]".parse().unwrap();
+        assert_eq!(ep.ip, ip("2620:fe::10"));
+        assert_eq!(ep.port, 853);
+        assert_eq!(ep.server_name.as_ref(), "dns10.quad9.net");
+
+        // Explicit IP SAN differs from socket IP
+        let ep: DoqEndpoint = "76.76.2.11@127.0.0.1:8853".parse().unwrap();
+        assert_eq!(ep.ip, ip("127.0.0.1"));
+        assert_eq!(ep.port, 8853);
+        assert_eq!(ep.server_name.as_ref(), "76.76.2.11");
+    }
+
+    #[test]
+    fn doq_endpoint_rejects_invalid_inputs() {
+        for bad in [
+            "",
+            "@94.140.14.140",
+            ".@94.140.14.140",
+            "a@b@94.140.14.140",
+            "bad host@94.140.14.140",
+            "-bad.example@94.140.14.140",
+            "bad-.example@94.140.14.140",
+            "bad..example@94.140.14.140",
+            "999.999.999.999@94.140.14.140",
+            "p0.freedns.controld.com@76.76.2.11:0",
+            "p0.freedns.controld.com@not-an-ip",
+            "p0.freedns.controld.com",
+            "[127.0.0.1]",
+            "127.0.0.1:0",
+        ] {
+            assert!(
+                bad.parse::<DoqEndpoint>().is_err(),
+                "expected DoqEndpoint::from_str to reject {:?}",
+                bad
+            );
+        }
+    }
+
+    #[test]
+    fn doq_presets_have_expected_unfiltered_endpoints() {
+        let cases: &[(&str, &str, &[&str])] = &[
+            (
+                "adguard",
+                "unfiltered.adguard-dns.com",
+                &["94.140.14.140", "94.140.14.141", "2a10:50c0::1:ff", "2a10:50c0::2:ff"],
+            ),
+            ("controld", "p0.freedns.controld.com", &["76.76.2.11", "2606:1a40::11"]),
+            (
+                "nextdns",
+                "dns.nextdns.io",
+                &["45.90.28.0", "45.90.30.0", "2a07:a8c0::", "2a07:a8c1::"],
+            ),
+            (
+                "quad9",
+                "dns10.quad9.net",
+                &["9.9.9.10", "149.112.112.10", "2620:fe::10", "2620:fe::fe:10"],
+            ),
+        ];
+
+        for &(preset, expected_sni, expected_ips) in cases {
+            let spec = parse_doq_spec(preset).unwrap();
+            let cfg = build_doq_config(&[spec], &[]).unwrap();
+            let servers = cfg.name_servers();
+            let expected: Vec<IpAddr> = expected_ips.iter().map(|s| ip(s)).collect();
+            let actual: Vec<IpAddr> = servers.iter().map(|ns| ns.ip).collect();
+            assert_eq!(actual, expected, "preset '{}' IP mismatch", preset);
+
+            for ns in servers {
+                assert!(ns.trust_negative_responses);
+                assert_eq!(ns.connections.len(), 1);
+                let conn = &ns.connections[0];
+                assert_eq!(conn.port, 853);
+                match &conn.protocol {
+                    ProtocolConfig::Quic { server_name } => {
+                        assert_eq!(server_name.as_ref(), expected_sni);
+                    }
+                    other => panic!("expected ProtocolConfig::Quic, got {:?}", other),
+                }
+            }
+        }
+
+        // Bare --doq without -R defaults to AdGuard Unfiltered
+        let bare_cfg = build_doq_config(&[DoqSpec::Bare], &[]).unwrap();
+        let adguard_cfg =
+            build_doq_config(&[DoqSpec::Presets(vec![DoqPreset::Adguard])], &[]).unwrap();
+        let summarize = |cfg: &ResolverConfig| -> Vec<(IpAddr, u16, String)> {
+            cfg.name_servers()
+                .iter()
+                .map(|ns| {
+                    let conn = &ns.connections[0];
+                    let sni = match &conn.protocol {
+                        ProtocolConfig::Quic { server_name } => server_name.to_string(),
+                        other => panic!("expected Quic, got {:?}", other),
+                    };
+                    (ns.ip, conn.port, sni)
+                })
+                .collect()
+        };
+        assert_eq!(summarize(&bare_cfg), summarize(&adguard_cfg));
+
+        // --doq=all expands to all 4 providers (4 + 2 + 4 + 4 = 14 unique endpoints)
+        let all_cfg = build_doq_config(&[parse_doq_spec("all").unwrap()], &[]).unwrap();
+        assert_eq!(all_cfg.name_servers().len(), 14);
+    }
+
+    #[test]
+    fn build_doq_config_pools_presets_and_custom_resolvers_with_dedup() {
+        // Bare --doq with -R uses ONLY the custom -R endpoints (does not add adguard)
+        let cfg = build_doq_config(
+            &[DoqSpec::Bare],
+            &["p0.freedns.controld.com@76.76.2.11".to_string(), "[2606:1a40::11]:8853".to_string()],
+        )
+        .unwrap();
+        let servers = cfg.name_servers();
+        assert_eq!(servers.len(), 2);
+
+        assert_eq!(servers[0].ip, ip("76.76.2.11"));
+        assert_eq!(servers[0].connections.len(), 1);
+        assert_eq!(servers[0].connections[0].port, 853);
+        assert!(matches!(
+            &servers[0].connections[0].protocol,
+            ProtocolConfig::Quic { server_name } if server_name.as_ref() == "p0.freedns.controld.com"
+        ));
+
+        assert_eq!(servers[1].ip, ip("2606:1a40::11"));
+        assert_eq!(servers[1].connections.len(), 1);
+        assert_eq!(servers[1].connections[0].port, 8853);
+        assert!(matches!(
+            &servers[1].connections[0].protocol,
+            ProtocolConfig::Quic { server_name } if server_name.as_ref() == "2606:1a40::11"
+        ));
+
+        // Explicit preset + custom -R pools both together and deduplicates identical endpoints
+        let pooled = build_doq_config(
+            &[parse_doq_spec("controld,CONTROLD").unwrap()],
+            &[
+                "p0.freedns.controld.com@76.76.2.11".to_string(), // duplicate of controld v4
+                "dns.nextdns.io@45.90.28.0:8853".to_string(),     // distinct custom endpoint
+            ],
+        )
+        .unwrap();
+        let pooled_ips: Vec<(IpAddr, u16)> =
+            pooled.name_servers().iter().map(|ns| (ns.ip, ns.connections[0].port)).collect();
+        assert_eq!(
+            pooled_ips,
+            vec![(ip("76.76.2.11"), 853), (ip("2606:1a40::11"), 853), (ip("45.90.28.0"), 8853)]
+        );
+
+        // controld,all preserves controld first and yields 14 unique endpoints total
+        let dedup_all = build_doq_config(&[parse_doq_spec("controld,all").unwrap()], &[]).unwrap();
+        assert_eq!(dedup_all.name_servers().len(), 14);
+        assert_eq!(dedup_all.name_servers()[0].ip, ip("76.76.2.11"));
+    }
+
+    #[test]
+    fn build_plain_resolver_config_sets_udp_tcp_and_rejects_sni() {
+        let cfg = build_plain_resolver_config(&[
+            "8.8.8.8".to_string(),
+            "[2001:4860:4860::8888]:5353".to_string(),
+        ])
+        .unwrap();
+        let servers = cfg.name_servers();
+        assert_eq!(servers.len(), 2);
+        assert_eq!(servers[0].ip, ip("8.8.8.8"));
+        assert_eq!(servers[0].connections.len(), 2);
+        assert!(servers[0].connections.iter().all(|c| c.port == 53));
+        assert_eq!(servers[1].ip, ip("2001:4860:4860::8888"));
+        assert!(servers[1].connections.iter().all(|c| c.port == 5353));
+
+        // SNI@IP syntax without --doq returns a helpful error
+        let err = build_plain_resolver_config(&["p0.freedns.controld.com@76.76.2.11".to_string()])
+            .unwrap_err();
+        assert!(err.contains("--doq"), "unexpected error: {}", err);
+
+        // Port 0 is rejected
+        assert!(build_plain_resolver_config(&["127.0.0.1:0".to_string()]).is_err());
+    }
+
+    #[test]
+    fn cli_doq_flags_presets_and_conflicts() {
+        // Bare --doq
+        let args = Args::try_parse_from(["ruresol", "--doq", "--type", "A"]).unwrap();
+        assert_eq!(args.doq, Some(vec![DoqSpec::Bare]));
+        assert!(!args.doh);
+        assert!(args.resolver.is_empty());
+
+        // Single, comma-separated, repeated, and case-insensitive --doq=PRESET
+        let args = Args::try_parse_from([
+            "ruresol",
+            "--doq=controld,Quad9",
+            "--doq=nextdns",
+            "--type",
+            "A",
+        ])
+        .unwrap();
+        assert_eq!(
+            args.doq,
+            Some(vec![
+                DoqSpec::Presets(vec![DoqPreset::Controld, DoqPreset::Quad9]),
+                DoqSpec::Presets(vec![DoqPreset::Nextdns]),
+            ])
+        );
+
+        // --doq=all combined with -R
+        let args = Args::try_parse_from([
+            "ruresol",
+            "--doq=all",
+            "-R",
+            "p0.freedns.controld.com@76.76.2.11",
+            "-R",
+            "[2606:1a40::11]:8853",
+            "--type",
+            "A",
+        ])
+        .unwrap();
+        assert_eq!(args.doq, Some(vec![DoqSpec::Presets(ALL_DOQ_PRESETS.to_vec())]));
+        assert_eq!(
+            args.resolver,
+            vec!["p0.freedns.controld.com@76.76.2.11", "[2606:1a40::11]:8853"]
+        );
+
+        // Bare --doq combined with -R
+        let args = Args::try_parse_from([
+            "ruresol",
+            "--doq",
+            "-R",
+            "dns.nextdns.io@45.90.28.0",
+            "--type",
+            "A",
+        ])
+        .unwrap();
+        assert_eq!(args.doq, Some(vec![DoqSpec::Bare]));
+        assert_eq!(args.resolver, vec!["dns.nextdns.io@45.90.28.0"]);
+
+        // require_equals = true: space-separated `--doq controld` must be rejected
+        assert!(Args::try_parse_from(["ruresol", "--doq", "controld", "--type", "A"]).is_err());
+
+        // Invalid preset names and empty comma-separated entries are rejected
+        assert!(Args::try_parse_from(["ruresol", "--doq=bogus", "--type", "A"]).is_err());
+        assert!(Args::try_parse_from(["ruresol", "--doq=controld,", "--type", "A"]).is_err());
+        assert!(
+            Args::try_parse_from(["ruresol", "--doq=controld,,nextdns", "--type", "A"]).is_err()
+        );
+
+        // --doq and --doq=PRESET conflict with --doh
+        assert!(Args::try_parse_from(["ruresol", "--doq", "--doh", "--type", "A"]).is_err());
+        assert!(
+            Args::try_parse_from(["ruresol", "--doq=controld", "--doh", "--type", "A"]).is_err()
+        );
+        // --doh still conflicts with -R
+        assert!(
+            Args::try_parse_from(["ruresol", "--doh", "-R", "1.1.1.1", "--type", "A"]).is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn tokio_resolver_builds_with_doq_presets_and_custom_config() {
+        let all_cfg = build_doq_config(&[DoqSpec::Presets(ALL_DOQ_PRESETS.to_vec())], &[]).unwrap();
+        let all_res = TokioResolver::builder_with_config(all_cfg, TokioRuntimeProvider::default())
+            .with_options(ResolverOpts::default())
+            .build();
+        assert!(all_res.is_ok(), "failed to build all-presets DoQ resolver: {:?}", all_res);
+
+        let custom_cfg =
+            build_doq_config(&[DoqSpec::Bare], &["p0.freedns.controld.com@76.76.2.11".to_string()])
+                .unwrap();
+        let custom_res =
+            TokioResolver::builder_with_config(custom_cfg, TokioRuntimeProvider::default())
+                .with_options(ResolverOpts::default())
+                .build();
+        assert!(custom_res.is_ok(), "failed to build custom DoQ resolver: {:?}", custom_res);
+    }
+
+    #[tokio::test]
+    async fn doq_query_sends_quic_initial_for_sni_and_ip_literal() {
+        // Bind a local UDP socket and verify that both hostname SNI and IP-literal fallback
+        // initialize rustls/quinn (ALPN "doq") and emit an RFC 9000 QUIC Initial datagram
+        // (>= 1200 bytes with long-header bit set) without requiring external network access.
+        let blackhole = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let port = blackhole.local_addr().unwrap().port();
+
+        let mut opts = ResolverOpts::default();
+        opts.timeout = Duration::from_millis(500);
+        opts.attempts = 1;
+
+        let mut buf = [0u8; 2048];
+        for spec in [format!("dns.example@127.0.0.1:{}", port), format!("127.0.0.1:{}", port)] {
+            let cfg = build_doq_config(&[DoqSpec::Bare], std::slice::from_ref(&spec)).unwrap();
+            let resolver = TokioResolver::builder_with_config(cfg, TokioRuntimeProvider::default())
+                .with_options(opts.clone())
+                .build()
+                .unwrap();
+
+            let lookup_task = tokio::spawn(async move {
+                let _ = resolver.lookup("example.com", RecordType::A).await;
+            });
+
+            let recv = tokio::time::timeout(Duration::from_secs(2), blackhole.recv_from(&mut buf))
+                .await
+                .unwrap_or_else(|_| panic!("timed out waiting for QUIC Initial for {}", spec))
+                .unwrap();
+            lookup_task.abort();
+
+            let (len, _) = recv;
+            assert!(
+                len >= 1200,
+                "expected RFC 9000 QUIC Initial (>= 1200 bytes) for {}, got {} bytes",
+                spec,
+                len
+            );
+            assert_ne!(
+                buf[0] & 0x80,
+                0,
+                "expected QUIC long-header packet for {}, got first byte {:#04x}",
+                spec,
+                buf[0]
+            );
+        }
     }
 }

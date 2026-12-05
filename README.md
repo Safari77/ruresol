@@ -87,8 +87,9 @@ ruresol -r -u -i ips.txt
 | :---- | :---- | :---- | :---- |
 | -r | --reverse | Reverse lookup mode (IP -> Hostname). |  |
 | -a | --address | Address lookup mode (Hostname -> IP). |  |
-| -R | --resolver | Custom DNS resolvers (e.g., 8.8.8.8 or 127.0.0.1:5353 or [2001:34::cafe]:53 ). Can be used multiple times. | System default |
+| -R | --resolver | Custom DNS resolvers (e.g., 8.8.8.8, 127.0.0.1:5353, [2001:34::cafe]:53, or with --doq: [SNI@]IP[:PORT]). Can be used multiple times. | System default |
 |    | --doh | Use DNS-over-HTTPS (Routes via Cloudflare's secure endpoint). | False |
+|    | --doq[=PRESET] | Use DNS-over-QUIC (RFC 9250 on UDP/853). Bare `--doq` defaults to `adguard` (or custom `-R [SNI@]IP[:PORT]` only); `--doq=PRESET[,PRESET...]` selects unfiltered presets (`adguard`, `controld`, `nextdns`, `quad9`, `all`) and can be repeated or combined with `-R`. | False |
 | -4 | --ipv4 | Query A records. |  |
 | -6 | --ipv6 | Query AAAA records. |  |
 | -i | --input | Read inputs from a file instead of stdin. Use - to explicitly force stdin. | - |
